@@ -1,14 +1,36 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
 from fastapi import FastAPI
 from pydantic import BaseModel
 from pydantic_ai import Agent
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 from shared.llm import get_model
 from shared.prompts import load_prompt
+from shared import watchlist
 from agents.movie_graph import movie_graph
 
-app = FastAPI(title="Skynet")
+# ---------- daily job ----------
+async def daily_check():
+    for wid, movie, city in watchlist.all_watches():
+        try:
+            out = await movie_graph.ainvoke({"question": f"{movie} tickets in {city}"})
+            watchlist.save_result(wid, out["answer"])
+        except Exception as e:
+            watchlist.save_result(wid, f"check failed: {e}")
 
-# ---------- models for request and reply ----------
+scheduler = AsyncIOScheduler()
+scheduler.add_job(daily_check, CronTrigger(hour=9, minute=0))
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    scheduler.start()
+    yield
+    scheduler.shutdown()
+
+app = FastAPI(title="Skynet", lifespan=lifespan)
+
+# ---------- request and reply models ----------
 class ChatIn(BaseModel):
     message: str
 
@@ -33,8 +55,32 @@ async def find_movie_tickets(request: str) -> str:
     out = await movie_graph.ainvoke({"question": request})
     return out["answer"]
 
+@agent.tool_plain
+def watch_movie_daily(movie: str, city: str) -> str:
+    """Use ONLY when the user explicitly asks to check daily or keep watching a movie."""
+    watchlist.add(movie, city)
+    return f"Okay, I will check {movie} in {city} every day at 9 AM."
+
+@agent.tool_plain
+def get_watch_updates() -> str:
+    """Show the latest saved results for the movies the user is watching daily."""
+    rows = watchlist.latest()
+    if not rows:
+        return "You are not watching any movies."
+    return "\n\n".join(
+        f"{m} in {c} (checked {t or 'not yet'}):\n{r or 'no result yet'}"
+        for m, c, t, r in rows
+    )
+
+@agent.tool_plain
+def stop_watching(movie: str) -> str:
+    """Stop the daily check for a movie."""
+    watchlist.remove(movie)
+    return f"Stopped watching {movie}."
+
 # ---------- router ----------
-TASK_WORDS = ("ticket", "seat", "movie", "show", "book", "price", "time", "track", "alert")
+TASK_WORDS = ("ticket", "seat", "movie", "show", "book", "price", "time",
+              "track", "alert", "daily", "watch", "update", "stop", "every day")
 
 def is_task(message: str) -> bool:
     m = message.lower()
@@ -44,6 +90,17 @@ def is_task(message: str) -> bool:
 @app.get("/health")
 def health():
     return {"status": "ok"}
+    
+@app.get("/watchlist", tags=["Watchlist"])
+def get_watchlist():
+    """Everything currently being checked daily."""
+    return watchlist.list_all()
+
+@app.delete("/watchlist/{movie}", tags=["Watchlist"])
+def delete_watch(movie: str):
+    """Stop watching a movie."""
+    watchlist.remove(movie)
+    return {"removed": movie}
 
 @app.post("/chat", response_model=ChatOut)
 async def chat(body: ChatIn):
